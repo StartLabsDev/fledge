@@ -5,7 +5,7 @@
 use super::icons;
 use super::machine::Setting;
 use super::model::{self, ActionCard, AlarmCard, AlarmMode, Alert, BrowserCard, BrowserItem, BrowserMode, BrowserProvider, CameraCard, Card, ClimateCard,
-                   ClimateChoice, CoverCard, Glance, Layout, Light, LightsCard, Line, MediaCard, Nest, OptionsCard, Weather};
+                   ClimateChoice, CoverCard, Glance, Layout, Light, LightsCard, Line, MediaCard, Nest, OptionsCard, TimerCard, Weather};
 use super::paint::{self, *};
 
 use std::borrow::Cow;
@@ -82,6 +82,20 @@ pub enum Screen<'a> {
     /// The thermostat off and its ring turned: the Nest's question, and Heat
     /// (Cool), Off and Cancel listed as Settings are, `selected` from 1.
     ModePrompt { nest: Cow<'a, Nest>, selected: usize },
+    /// Kitchen timer among the cards, or opened: `remaining` seconds left
+    /// (or the duration being set); `total` for the orange arc; `phase`
+    /// idle / running / paused / finished.
+    TimerCard { card: &'a TimerCard },
+    TimerView { card: &'a TimerCard, remaining: u32, total: u32, phase: TimerPhase },
+}
+
+/// How a kitchen timer shows while open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimerPhase {
+    Idle,
+    Running,
+    Paused,
+    Finished,
 }
 
 const HALF: f32 = 240.0;
@@ -156,6 +170,10 @@ pub fn draw(fonts: &Fonts, screen: &Screen, sweep: Option<f32>) -> Canvas {
         }
         Screen::AlarmOpen { card, arm, sensors } => alarm_open(fonts, card, arm, sensors),
         Screen::AlarmModes { card, selected } => alarm_modes(fonts, card, *selected),
+        Screen::TimerCard { card } => timer_card(fonts, card),
+        Screen::TimerView { card, remaining, total, phase } => {
+            timer_view(fonts, card, *remaining, *total, *phase)
+        }
         Screen::Glance { at } => glance_screen(fonts, at),
         Screen::LightList { card, selected } => light_list(fonts, card, *selected),
         Screen::NestCard { nest, .. } if nest.asked.is_some() => nest_status(fonts, nest),
@@ -786,6 +804,58 @@ fn action_card(fonts: &Fonts, card: &ActionCard, done: bool, opened: bool) -> Ca
     let hint = if done { "Done" } else if opened { "Hold to run" } else { "" };
     line(&mut p, fonts, 330.0, hint, if done { ACTION } else { GREY });
     p
+}
+
+/// Kitchen timer among the cards: icon and name.
+fn timer_card(fonts: &Fonts, card: &TimerCard) -> Canvas {
+    let mut p = paint::face(BLACK);
+    paint::ring(&mut p, |_| colour(DIM), &[]);
+    let icon_name = if card.icon.is_empty() { "mdi:timer-outline" } else { card.icon.as_str() };
+    icon(&mut p, icon_name, &card.id, HALF, 178.0, 96.0, WHITE);
+    let name = if card.name.is_empty() { "Timer" } else { card.name.as_str() };
+    let name = paint::fit(fonts.regular(), 36.0, name, 0.0, 330.0);
+    paint::text(&mut p, fonts.regular(), 36.0, HALF, 286.0, &name, 0.0, WHITE);
+    p
+}
+
+fn timer_mmss(secs: u32) -> String {
+    let secs = secs.min(99 * 60 + 59);
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+/// Opened kitchen timer: large MM:SS, TIMER label, hint, orange arc.
+fn timer_view(fonts: &Fonts, card: &TimerCard, remaining: u32, total: u32, phase: TimerPhase) -> Canvas {
+    let mut p = paint::face(BLACK);
+    let accent = AMBER;
+    match phase {
+        TimerPhase::Finished => {
+            let glow = 0.55 + 0.45 * ((unix_frac() * 4.0).sin() * 0.5 + 0.5);
+            paint::ring(&mut p, |_| alpha(accent, glow), &[]);
+        }
+        TimerPhase::Running | TimerPhase::Paused if total > 0 => {
+            let lit = remaining as f32 / total as f32 * (TICKS.saturating_sub(1)) as f32;
+            paint::ring(&mut p, |i| if i as f32 <= lit { colour(accent) } else { colour(DIM) }, &[]);
+        }
+        _ => paint::ring(&mut p, |_| colour(DIM), &[]),
+    }
+    dial_words(&mut p, fonts, ABOVE_BASELINE, "Timer", GREY, Some(
+        if card.icon.is_empty() { "mdi:timer-outline" } else { card.icon.as_str() }));
+    let digits = timer_mmss(remaining);
+    paint::text(&mut p, fonts.regular(), 88.0, HALF, NUMBER_BASELINE, &digits, 0.0, WHITE);
+    let hint = match phase {
+        TimerPhase::Idle => "Press to start",
+        TimerPhase::Running => "Remaining",
+        TimerPhase::Paused => "Paused",
+        TimerPhase::Finished => "Press to dismiss",
+    };
+    dial_words(&mut p, fonts, UNDER_BASELINE, hint, GREY, None);
+    p
+}
+
+/// Fractional seconds for a soft finished pulse (wall clock).
+fn unix_frac() -> f32 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f32()).unwrap_or(0.0)
 }
 
 /// A camera's latest still, the whole display; before the first, its icon

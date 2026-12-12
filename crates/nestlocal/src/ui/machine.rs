@@ -32,6 +32,10 @@ pub const MENU_EVERY: Duration = Duration::from_millis(220);
 pub const PROMPT_TURN: i32 = 250;
 /// A percent of brightness or volume; a thermostat's step (half a degree).
 pub const VALUE_STEP: i32 = 30;
+/// Kitchen timer defaults: 15 minutes set, up to 99:59, chime every 2.5s.
+pub const TIMER_DEFAULT: u32 = 15 * 60;
+pub const TIMER_MAX: u32 = 99 * 60;
+pub const TIMER_CHIME: Duration = Duration::from_millis(2500);
 
 /// What a turn does to a ring's value.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -359,6 +363,8 @@ pub enum Mode {
     AlarmPad { slot: usize, arm: Option<u8>, at: u8, entered: Code },
     /// Arming to `arm` refused with a door or window open: arm anyway?
     AlarmOpen { slot: usize, arm: u8 },
+    /// Kitchen timer opened: Nest owns the countdown.
+    TimerView { slot: usize },
 }
 
 impl Mode {
@@ -380,7 +386,7 @@ impl Mode {
             | Mode::Members { slot, .. }
             | Mode::CoverSet { slot, .. } | Mode::ActionView { slot } | Mode::FaceView { slot } | Mode::AlarmView { slot } | Mode::AlarmPad { slot, .. }
             | Mode::AlarmModes { slot, .. }
-            | Mode::AlarmOpen { slot, .. } => Some(Slot::Card(*slot)),
+            | Mode::AlarmOpen { slot, .. } | Mode::TimerView { slot } => Some(Slot::Card(*slot)),
             Mode::Dial { of, .. } | Mode::DialList { of, .. } | Mode::Prompt { of, .. } => Some(of.slot()),
             Mode::Menu { view, .. } => view.card_slot(),
             _ => None,
@@ -517,6 +523,15 @@ pub struct Machine {
     alarm_drawn: Option<Instant>,
     /// Values sent to Home Assistant's devices, and when (EXPECT).
     expected: Vec<(Command, Instant)>,
+    /// Kitchen timer: Nest owns the clock (duration being set, deadline
+    /// while running, remaining while paused, finished until dismissed).
+    pub timer_set: u32,
+    pub timer_deadline: Option<Instant>,
+    pub timer_paused: Option<u32>,
+    pub timer_finished: bool,
+    timer_chime_at: Option<Instant>,
+    /// Which timer card last owned the running/finished state.
+    timer_slot: Option<usize>,
 }
 
 impl Machine {
@@ -529,6 +544,8 @@ impl Machine {
             rests: false, near_at: None, kept_dark: false, floor: None, push: None, alarm_states: Default::default(), alarm_takeover: None,
             alarm_code: None, alarm_arming: None, alarm_wait: None, alarm_note: None, alarm_locked: None,
             alarm_open: Vec::new(), alarm_drawn: None, expected: Vec::new(),
+            timer_set: TIMER_DEFAULT, timer_deadline: None, timer_paused: None, timer_finished: false,
+            timer_chime_at: None, timer_slot: None,
         }
     }
 
@@ -668,6 +685,7 @@ impl Machine {
             }
             Mode::ActionView { slot } => matches!(cards.cards.get(*slot), Some(Card::Action(_))),
             Mode::FaceView { slot } => matches!(cards.cards.get(*slot), Some(Card::Face(_))),
+            Mode::TimerView { slot } => matches!(cards.cards.get(*slot), Some(Card::Timer(_))),
             Mode::Members { slot, .. } => matches!(cards.cards.get(*slot), Some(Card::Lights(c)) if !c.members.is_empty()),
             Mode::LightDim { slot, light, .. } | Mode::LightWarmth { slot, light, .. }
             | Mode::LightHue { slot, light, .. } => match cards.cards.get(*slot) {
@@ -1021,6 +1039,17 @@ impl Machine {
     /// The display lit: what Home Assistant chose shows, as it lights.
     fn wake(&mut self, out: &mut Vec<Effect>) {
         self.woke = true;
+        // Auto wake on Nest: a kitchen timer in progress beats the speaker /
+        // night light / chooser HA picked — Nest owns that clock.
+        if self.timer_in_progress() {
+            if let Some(slot) = self.timer_slot.or_else(|| {
+                self.cards.cards.iter().position(|c| matches!(c, Card::Timer(_)))
+            }) {
+                self.timer_slot = Some(slot);
+                self.go(Mode::TimerView { slot }, out);
+                return;
+            }
+        }
         match self.cards.wake() {
             Wake::Chooser => {
                 self.hint = true;
@@ -1209,6 +1238,16 @@ impl Machine {
             }
             // A face open: the ring does nothing (it has no value to set).
             Mode::AlarmView { .. } | Mode::AlarmOpen { .. } | Mode::ActionView { .. } | Mode::FaceView { .. } => return,
+            // Timer ring only while setting or paused.
+            Mode::TimerView { .. } if self.timer_deadline.is_some() || self.timer_finished => return,
+            Mode::TimerView { .. } => {
+                let base = self.timer_paused.unwrap_or(self.timer_set);
+                let step = if base < 5 * 60 { 15i32 } else { 60 };
+                let next = (base as i32 + steps * step).clamp(step, TIMER_MAX as i32) as u32;
+                if next == base {
+                    return;
+                }
+            }
             _ => {}
         }
         out.push(Effect::Click);
@@ -1324,6 +1363,18 @@ impl Machine {
                 let last = self.alarm(slot).map_or(1, |card| alarm_options(card).len()) as i32 - 1;
                 self.mode = Mode::AlarmModes { slot, selected: (selected as i32 + steps).clamp(0, last) as usize };
             }
+            Mode::TimerView { slot } => {
+                let base = self.timer_paused.unwrap_or(self.timer_set);
+                let step = if base < 5 * 60 { 15i32 } else { 60 };
+                let next = (base as i32 + steps * step).clamp(step, TIMER_MAX as i32) as u32;
+                if self.timer_paused.is_some() {
+                    self.timer_paused = Some(next);
+                } else {
+                    self.timer_set = next;
+                }
+                self.timer_slot = Some(slot);
+                self.timer_publish(out);
+            }
             Mode::Idle | Mode::Native | Mode::Alert { .. } | Mode::Camera { .. } | Mode::Glance
             | Mode::AlarmView { .. } | Mode::AlarmOpen { .. } | Mode::ActionView { .. } | Mode::FaceView { .. } => {}
         }
@@ -1373,6 +1424,10 @@ impl Machine {
                     Some(Card::Alarm(_)) => Mode::AlarmView { slot },
                     // A glance face: full screen, to look at.
                     Some(Card::Face(_)) => Mode::FaceView { slot },
+                    Some(Card::Timer(_)) => {
+                        self.timer_slot = Some(slot);
+                        Mode::TimerView { slot }
+                    }
                     Some(Card::Unknown) | None => return,
                 };
                 self.go(mode, out);
@@ -1549,6 +1604,7 @@ impl Machine {
                 self.alarm_send(slot, Some(arm), code, true, out);
                 self.go(Mode::AlarmView { slot }, out);
             }
+            Mode::TimerView { slot } => self.timer_press(slot, out),
             Mode::Prompt { of, target, selected } => {
                 if selected == PROMPT_ON {
                     if let Some(mode) = self.on_mode(of) {
@@ -2065,6 +2121,12 @@ impl Machine {
             Mode::Volume { slot, .. } => self.toggle(slot, None, out),
             // A blind's own screen: held, it opens or closes whole.
             Mode::CoverSet { slot, .. } => self.toggle(slot, None, out),
+            // Held on the timer: back to the cards (cancel stays running).
+            Mode::TimerView { slot } => {
+                out.push(Effect::Click);
+                self.go(Mode::Chooser(self.place(Slot::Card(slot))), out);
+                return;
+            }
             _ => false,
         };
         if toggled {
@@ -2206,6 +2268,142 @@ impl Machine {
                 self.alarm(*slot).is_some_and(AlarmCard::urgent)
             }
             _ => false,
+        }
+    }
+
+    /// Seconds left on the kitchen timer at `now`.
+    pub fn timer_remaining(&self, now: Instant) -> u32 {
+        if self.timer_finished {
+            return 0;
+        }
+        if let Some(left) = self.timer_paused {
+            return left;
+        }
+        if let Some(deadline) = self.timer_deadline {
+            return deadline.saturating_duration_since(now).as_secs() as u32;
+        }
+        self.timer_set
+    }
+
+    /// Total seconds for the orange arc (set duration).
+    pub fn timer_total(&self) -> u32 {
+        self.timer_set.max(1)
+    }
+
+    pub fn timer_phase(&self) -> super::screens::TimerPhase {
+        use super::screens::TimerPhase;
+        if self.timer_finished {
+            TimerPhase::Finished
+        } else if self.timer_deadline.is_some() {
+            TimerPhase::Running
+        } else if self.timer_paused.is_some() {
+            TimerPhase::Paused
+        } else {
+            TimerPhase::Idle
+        }
+    }
+
+    /// Running, paused, or finished (awaiting dismiss): wake shows the timer.
+    fn timer_in_progress(&self) -> bool {
+        self.timer_deadline.is_some() || self.timer_paused.is_some() || self.timer_finished
+    }
+
+    fn timer_id(&self, slot: usize) -> String {
+        match self.card(slot) {
+            Some(Card::Timer(card)) => card.id.clone(),
+            _ => "timer".into(),
+        }
+    }
+
+    fn timer_publish(&mut self, out: &mut Vec<Effect>) {
+        let slot = self.timer_slot.or_else(|| {
+            self.cards.cards.iter().position(|c| matches!(c, Card::Timer(_)))
+        });
+        let Some(slot) = slot else { return };
+        let id = self.timer_id(slot);
+        let remaining = self.timer_remaining(self.last_input);
+        let state = match self.timer_phase() {
+            super::screens::TimerPhase::Idle => "idle",
+            super::screens::TimerPhase::Running => "running",
+            super::screens::TimerPhase::Paused => "paused",
+            super::screens::TimerPhase::Finished => "finished",
+        };
+        out.push(Effect::Send(Command::Timer {
+            id, state: state.into(), remaining, duration: self.timer_total(),
+        }));
+    }
+
+    fn timer_press(&mut self, slot: usize, out: &mut Vec<Effect>) {
+        self.timer_slot = Some(slot);
+        if self.timer_finished {
+            self.timer_finished = false;
+            self.timer_deadline = None;
+            self.timer_paused = None;
+            self.timer_chime_at = None;
+            self.timer_set = TIMER_DEFAULT;
+            self.timer_publish(out);
+            self.dirty = true;
+            return;
+        }
+        if let Some(deadline) = self.timer_deadline.take() {
+            let left = deadline.saturating_duration_since(self.last_input).as_secs() as u32;
+            self.timer_paused = Some(left.max(1));
+            self.timer_chime_at = None;
+            self.timer_publish(out);
+            self.dirty = true;
+            return;
+        }
+        let secs = self.timer_paused.take().unwrap_or(self.timer_set).max(1);
+        self.timer_set = secs;
+        self.timer_deadline = Some(self.last_input + Duration::from_secs(secs as u64));
+        self.timer_finished = false;
+        self.timer_publish(out);
+        self.dirty = true;
+    }
+
+    /// Countdown, finished takeover, and repeating chime.
+    fn timer_tick(&mut self, now: Instant, lit: bool, out: &mut Vec<Effect>) {
+        if let Some(deadline) = self.timer_deadline {
+            if now >= deadline {
+                self.timer_deadline = None;
+                self.timer_paused = None;
+                self.timer_finished = true;
+                self.timer_chime_at = Some(now);
+                self.dirty = true;
+                if !lit {
+                    out.push(Effect::WakeDisplay);
+                    self.lighting = Some(now + LIGHTING);
+                }
+                out.push(Effect::Chime);
+                self.last_input = now;
+                if let Some(slot) = self.timer_slot.or_else(|| {
+                    self.cards.cards.iter().position(|c| matches!(c, Card::Timer(_)))
+                }) {
+                    if !matches!(self.mode, Mode::TimerView { .. })
+                        && !matches!(self.mode, Mode::Idle | Mode::Native | Mode::Alert { .. })
+                        && !self.alarm_urgent()
+                    {
+                        self.go(Mode::TimerView { slot }, out);
+                    } else if matches!(self.mode, Mode::Home | Mode::Chooser(_) | Mode::Glance) {
+                        self.go(Mode::TimerView { slot }, out);
+                    }
+                }
+                self.timer_publish(out);
+            } else if matches!(self.mode, Mode::TimerView { .. }) {
+                // Redraw as seconds tick down.
+                self.dirty = true;
+            }
+        }
+        if self.timer_finished {
+            if self.timer_chime_at.is_none_or(|at| now.duration_since(at) >= TIMER_CHIME) {
+                self.timer_chime_at = Some(now);
+                if !lit {
+                    out.push(Effect::WakeDisplay);
+                    self.lighting = Some(now + LIGHTING);
+                }
+                out.push(Effect::Chime);
+            }
+            self.dirty = true;
         }
     }
 
@@ -2525,6 +2723,7 @@ impl Machine {
     /// whether nlclient shows its home dial (only asked for when it matters).
     pub fn tick(&mut self, now: Instant, lit: bool, home_dial: &mut dyn FnMut() -> bool, out: &mut Vec<Effect>) {
         self.alarm_tick(now, lit, out);
+        self.timer_tick(now, lit, out);
         self.expected.retain(|(_, at)| now.duration_since(*at) < EXPECT);
         if let Mode::Alert { id, .. } = &self.mode {
             let dark = !lit && !self.lighting.is_some_and(|until| now < until);
@@ -2614,6 +2813,8 @@ impl Machine {
         let back = match self.mode {
             // An alarm coming in or going off stays until it's dealt with.
             _ if urgent => None,
+            // Finished timer stays until dismissed (chime loop).
+            Mode::TimerView { .. } if self.timer_finished => None,
             Mode::Glance if idle >= GLANCE_IDLE && !self.holds_screen() => Some(Mode::Home),
             Mode::Glance | Mode::Alert { .. } => None,
             Mode::Camera { .. } if idle >= timeout.max(CAMERA_IDLE) => Some(self.left_alone()),
@@ -2977,6 +3178,23 @@ mod tests {
         let mut out = vec![];
         rig.machine.wake_up(rig.now, true, &mut out);
         assert!(out.is_empty() && rig.machine.mode == Mode::Chooser(1), "showing already: left as it is");
+    }
+
+    #[test]
+    fn wake_prefers_a_running_timer_over_auto() {
+        let cards = Cards::parse(br#"{"cards":[
+            {"kind":"timer","id":"fledge_timer.kitchen","name":"Timer","icon":"mdi:timer-outline"},
+            {"kind":"media","id":"media_player.speaker","name":"Speaker","state":"playing","volume":30}],
+            "wake":1}"#).unwrap();
+        let mut rig = Rig::with(cards);
+        // Auto would open the playing speaker (wake:1); a running Nest timer wins.
+        rig.machine.timer_set = 90;
+        rig.machine.timer_deadline = Some(rig.now + Duration::from_secs(90));
+        rig.lit = false;
+        let mut out = vec![];
+        rig.machine.wake_up(rig.now, false, &mut out);
+        assert!(out.contains(&Effect::WakeDisplay));
+        assert_eq!(rig.machine.mode, Mode::TimerView { slot: 0 }, "running timer wins over Auto's speaker");
     }
 
     fn alert(id: &str, timeout: f64) -> Alert {

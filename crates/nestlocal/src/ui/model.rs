@@ -479,9 +479,22 @@ pub enum Card {
     /// A browse → launch list (protocol 16): playlists, scenes, movies —
     /// each its own card; folders nest, leaves launch.
     Browser(BrowserCard),
+    /// A kitchen timer (protocol 17): Nest owns the clock; ring sets
+    /// duration, press starts / pauses / dismisses.
+    Timer(TimerCard),
     /// A kind from a newer Fledge: left out rather than failing the rest.
     #[serde(other)]
     Unknown,
+}
+
+/// A Nest-local kitchen timer among the cards.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct TimerCard {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub icon: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
@@ -1717,6 +1730,8 @@ pub enum Command {
     /// One of this thermostat's own commands (<base>/set/<name>), done here
     /// rather than sent to Home Assistant: its target, Eco, its settings.
     Nest(String, String),
+    /// Kitchen timer status for Home Assistant (Nest owns the clock).
+    Timer { id: String, state: String, remaining: u32, duration: u32 },
 }
 
 impl Command {
@@ -1757,6 +1772,9 @@ impl Command {
                     out["code"] = json!(code.0);
                 }
                 out
+            }
+            Command::Timer { id, state, remaining, duration } => {
+                json!({"id": id, "action": "timer", "state": state, "remaining": remaining, "duration": duration})
             }
         }
     }

@@ -85,7 +85,7 @@ use crate::logf;
 ///  16  browser cards (kind "browser": browse → launch lists for playlists,
 ///      scenes, movies; launch / browse commands; Back + long-press pop;
 ///      cover mode: fullscreen artwork, ring browses covers)
-pub const PROTOCOL: u32 = 16;
+pub const PROTOCOL: u32 = 17;
 
 /// The alerts the Nest has shown, as its log tells them (motion.rs):
 /// each hands it its own screen until it's done.
@@ -648,6 +648,7 @@ fn card_name(card: &Card) -> &str {
         Card::Cover(card) => &card.name,
         Card::Alarm(card) => &card.name,
         Card::Face(card) => &card.name,
+        Card::Timer(card) => &card.name,
         Card::Unknown => "",
     }
 }
@@ -1697,6 +1698,7 @@ impl Runtime {
                 Some(Card::Cover(card)) => card.name.clone(),
                 Some(Card::Alarm(card)) => card.name.clone(),
                 Some(Card::Face(card)) => card.name.clone(),
+                Some(Card::Timer(card)) => card.name.clone(),
                 Some(Card::Unknown) | None => String::new(),
             },
             None => String::new(),
@@ -1851,6 +1853,7 @@ impl Runtime {
             Some(Card::Cover(card)) => Screen::CoverCard { card },
             Some(Card::Alarm(card)) => Screen::AlarmCard { card },
             Some(Card::Face(card)) => Screen::Glance { at: self.face_at(card) },
+            Some(Card::Timer(card)) => Screen::TimerCard { card },
             Some(Card::Unknown) => return,
             None => Screen::SettingsCard,
         };
@@ -2297,6 +2300,15 @@ impl Runtime {
                 Card::Alarm(card) => Screen::AlarmOpen { card, arm: card.modes.get(*arm as usize)?, sensors: &machine.alarm_open },
                 _ => return None,
             },
+            Mode::TimerView { slot } => match card(*slot)? {
+                Card::Timer(card) => Screen::TimerView {
+                    card,
+                    remaining: machine.timer_remaining(Instant::now()),
+                    total: machine.timer_total(),
+                    phase: machine.timer_phase(),
+                },
+                _ => return None,
+            },
             Mode::Alert { .. } => Screen::Alert { alert: machine.alert.as_ref()? },
             Mode::Glance => Screen::Glance { at: screens::GlanceIn { glance: machine.glance()?, cards: &machine.cards.cards,
                                                                      nest: machine.nest.as_ref(), now: unix_now() as i64 } },
@@ -2726,7 +2738,7 @@ fn depth(mode: &Mode, machine: &Machine) -> u8 {
     match mode {
         Mode::LightList { .. } | Mode::Dial { .. } | Mode::Volume { .. } | Mode::Camera { .. }
         | Mode::OptionList { .. } | Mode::BrowserList { .. } | Mode::CoverSet { .. } | Mode::Settings { .. }
-        | Mode::AlarmView { .. } | Mode::ActionView { .. } | Mode::FaceView { .. } => 1,
+        | Mode::AlarmView { .. } | Mode::ActionView { .. } | Mode::FaceView { .. } | Mode::TimerView { .. } => 1,
         // A lamp's own card opens straight to its dimmer; a room's, from its list.
         Mode::LightDim { slot, .. } => match machine.cards.cards.get(*slot) {
             Some(Card::Lights(card)) if card.lights.len() > 1 => 2,
